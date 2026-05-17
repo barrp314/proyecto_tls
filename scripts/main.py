@@ -9,6 +9,8 @@ import matplotlib.gridspec as gridspec
 import seaborn as sns
 from pyroute2 import IPRoute
 from datetime import datetime
+import warnings
+warnings.filterwarnings("ignore")
 
 # ─── Rutas ────────────────────────────────────────────────────────────────────
 PATH_DATA  = "data"
