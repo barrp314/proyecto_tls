@@ -52,27 +52,33 @@ def _get_tcp_retransmits() -> int:
 
 def _parse_openssl_output(stderr: str, stdout: str):
     """
-    Extrae del output de openssl s_client:
-      - handshake_ms : tiempo de negociación (ms)
-      - ctrl_bytes   : bytes de registros TLS de control (Handshake + Alert + ChangeCipherSpec)
-      - data_bytes   : bytes de datos de aplicación recibidos
+    Extrae del output de openssl s_client los bytes de control y datos.
+    Removido el sesgo de -brief para garantizar la lectura de estadísticas.
     """
-    handshake_ms = np.nan
     ctrl_bytes   = 0
     data_bytes   = 0
 
-    # Cambiado a buscar en stderr el reporte detallado de bytes leídos/escritos por s_client
-    hs_match = re.search(r"SSL handshake has read (\d+) bytes and written (\d+) bytes", stderr)
-    if hs_match:
-        ctrl_bytes = int(hs_match.group(1)) + int(hs_match.group(2))
+    # Buscar en stderr el reporte estadístico clásico de OpenSSL s_client
+    hs_match = re.search(r"VIP\s+handshake\s+has\s+read\s+(\d+)\s+bytes\s+and\s+written\s+(\d+)\s+bytes|👑\s*SSL\s+handshake\s+has\s+read\s+(\d+)\s+bytes\s+and\s+written\s+(\d+)\s+bytes", stderr, re.I)
+    
+    # Intento genérico si el formato varía por la versión de OpenSSL
+    if not hs_match:
+        hs_match = re.search(r"handshake\s+has\s+read\s+(\d+)\s+bytes\s+and\s+written\s+(\d+)\s+bytes", stderr, re.I)
 
+    if hs_match:
+        # Filtrar grupos que no sean None debido al OR de la expresión regular
+        valid_groups = [int(g) for g in hs_match.groups() if g is not None]
+        if len(valid_groups) >= 2:
+            ctrl_bytes = valid_groups[0] + valid_groups[1]
+
+    # Calcular bytes útiles del payload HTTP enviado por s_server -www
     cl_match = re.search(r"Content-Length:\s*(\d+)", stdout, re.I)
     if cl_match:
         data_bytes = int(cl_match.group(1))
     elif stdout:
-        data_bytes = max(len(stdout.encode()), 1)
+        data_bytes = max(len(stdout.encode('utf-8', errors='ignore')), 1)
 
-    return handshake_ms, ctrl_bytes, data_bytes
+    return ctrl_bytes, data_bytes
 
 
 # ─── Clase principal ──────────────────────────────────────────────────────────
@@ -123,10 +129,10 @@ class ExperimentManager:
         tls_flag = "-tls1_2" if version == "TLS1.2" else "-tls1_3"
         retrans_before = _get_tcp_retransmits()
 
-        # ── Medición TTE total (Simulando transferencia HTTP real para activar -www) ──
+        # ── Medición TTE total (Se elimina -brief para habilitar el volcado de bytes en stderr) ──
         cmd_full = (
             f"echo -e 'GET / HTTP/1.0\\r\\n\\r\\n' | "
-            f"timeout 5s openssl s_client -connect localhost:{port} {tls_flag} -brief"
+            f"timeout 5s openssl s_client -connect localhost:{port} {tls_flag}"
         )
         t0 = time.perf_counter()
         proc_full = subprocess.run(cmd_full, shell=True, capture_output=True, text=True)
@@ -144,11 +150,12 @@ class ExperimentManager:
         proc_hs = subprocess.run(cmd_hs, shell=True, capture_output=True, text=True)
         handshake_ms = (time.perf_counter() - t1) * 1000 if proc_hs.returncode == 0 else np.nan
 
-        # ── Bytes de control y útiles ──
-        _, ctrl_bytes, data_bytes = _parse_openssl_output(
+        # ── Bytes de control y útiles con parser corregido ──
+        ctrl_bytes, data_bytes = _parse_openssl_output(
             proc_full.stderr, proc_full.stdout
         )
-        if data_bytes > 0 and ctrl_bytes > 0:
+        
+        if success and data_bytes > 0 and ctrl_bytes > 0:
             overhead_ratio = ctrl_bytes / data_bytes
         else:
             overhead_ratio = np.nan
@@ -171,7 +178,7 @@ def generate_plots(df: pd.DataFrame, timestamp: str):
     sns.set_theme(style="whitegrid", font_scale=1.1)
     palette_v = {"TLS1.2": "#E07B39", "TLS1.3": "#3A86FF"}
 
-    # ── 1. Comparativa TTE: barras por latencia y escenario de ráfagas ──
+    # ── 1. Comparativa TTE ──
     g = sns.catplot(
         data=df, kind="bar",
         x="latency_cfg", y="tte_ms", hue="version",
@@ -184,7 +191,7 @@ def generate_plots(df: pd.DataFrame, timestamp: str):
     g.savefig(f"{PATH_PLOTS}/1_tte_comparativa_{timestamp}.png", bbox_inches="tight", dpi=150)
     plt.close("all")
 
-    # ── 2. Impacto del certificado en el handshake (boxplot) ──
+    # ── 2. Impacto del certificado ──
     fig, ax = plt.subplots(figsize=(9, 5))
     sns.boxplot(data=df, x="cert_type", y="handshake_ms", hue="version",
                 palette=palette_v, ax=ax, width=0.5, flierprops=dict(marker="o", ms=3))
@@ -194,7 +201,7 @@ def generate_plots(df: pd.DataFrame, timestamp: str):
     fig.savefig(f"{PATH_PLOTS}/2_handshake_cert_{timestamp}.png", bbox_inches="tight", dpi=150)
     plt.close("all")
 
-    # ── 3. Heatmap: Handshake Latency media — Latencia × Escenario ──
+    # ── 3. Heatmap: Handshake Latency media ──
     fig, axes = plt.subplots(1, 2, figsize=(14, 5))
     for ax, ver in zip(axes, ["TLS1.2", "TLS1.3"]):
         sub_df = df[df.version == ver]
@@ -211,7 +218,7 @@ def generate_plots(df: pd.DataFrame, timestamp: str):
     fig.savefig(f"{PATH_PLOTS}/3_heatmap_handshake_{timestamp}.png", bbox_inches="tight", dpi=150)
     plt.close("all")
 
-    # ── 4. Retransmissions vs. Escenario de pérdida, por versión ──
+    # ── 4. Retransmissions vs. Escenario de pérdida ──
     fig, ax = plt.subplots(figsize=(9, 5))
     retrans_agg = (df.groupby(["loss_scenario", "version"])["retrans_count"]
                    .mean().reset_index())
@@ -224,11 +231,7 @@ def generate_plots(df: pd.DataFrame, timestamp: str):
     fig.savefig(f"{PATH_PLOTS}/4_retrans_vs_loss_{timestamp}.png", bbox_inches="tight", dpi=150)
     plt.close("all")
 
-    # ── 5. Success Rate por condición de red ──
-    # Para calcular correctamente el success rate global, ocupamos agrupar antes de quitar NaNs
-    # (Este cálculo hereda los datos del df completo en el pipeline principal)
-    
-    # ── 6. Overhead Ratio vs. Latencia configurada (scatter + regresión) ──
+    # ── 6. Overhead Ratio vs. Latencia configurada ──
     fig, axes = plt.subplots(1, 2, figsize=(13, 5), sharey=True)
     for ax, ver in zip(axes, ["TLS1.2", "TLS1.3"]):
         sub = df[df.version == ver].dropna(subset=["overhead_ratio"])
@@ -244,12 +247,13 @@ def generate_plots(df: pd.DataFrame, timestamp: str):
         ax.set_title(f"{ver} — Overhead Ratio", fontweight="bold")
         ax.set_xlabel("Latencia Configurada (ms)")
         ax.set_ylabel("Overhead Ratio (ctrl / útil)")
-        ax.legend(title="Escenario / Jitter", fontsize=8)
+        if ax.get_legend():
+            ax.legend(title="Escenario / Jitter", fontsize=8)
     fig.suptitle("Overhead Ratio vs. Latencia (Gilbert-Elliot)", fontsize=14, fontweight="bold")
     fig.savefig(f"{PATH_PLOTS}/6_overhead_ratio_{timestamp}.png", bbox_inches="tight", dpi=150)
     plt.close("all")
 
-    # ── 7. Violin: distribución de TTE por jitter y versión ──
+    # ── 7. Violin: distribución de TTE ──
     fig, ax = plt.subplots(figsize=(10, 5))
     sns.violinplot(data=df, x="jitter_ms", y="tte_ms", hue="version",
                    split=True, palette=palette_v, inner="quartile",
@@ -260,11 +264,11 @@ def generate_plots(df: pd.DataFrame, timestamp: str):
     fig.savefig(f"{PATH_PLOTS}/7_violin_tte_jitter_{timestamp}.png", bbox_inches="tight", dpi=150)
     plt.close("all")
 
-    # ── 8. Dashboard de resumen: 4 métricas clave en una figura ──
+    # ── 8. Dashboard de resumen: 4 métricas clave ──
     fig = plt.figure(figsize=(16, 10))
     gs = gridspec.GridSpec(2, 2, figure=fig, hspace=0.45, wspace=0.35)
 
-    # 8a – TTE medio por versión y latencia
+    # 8a – TTE medio
     ax8a = fig.add_subplot(gs[0, 0])
     agg_tte = df.groupby(["latency_cfg", "version"])["tte_ms"].mean().reset_index()
     sns.lineplot(data=agg_tte, x="latency_cfg", y="tte_ms", hue="version",
@@ -272,7 +276,7 @@ def generate_plots(df: pd.DataFrame, timestamp: str):
     ax8a.set_title("TTE Promedio vs. Latencia", fontweight="bold")
     ax8a.set_xlabel("Latencia (ms)"); ax8a.set_ylabel("TTE (ms)")
 
-    # 8b – Handshake Latency media por versión y certificado
+    # 8b – Handshake Latency media
     ax8b = fig.add_subplot(gs[0, 1])
     agg_hs = df.groupby(["cert_type", "version"])["handshake_ms"].mean().reset_index()
     sns.barplot(data=agg_hs, x="cert_type", y="handshake_ms", hue="version",
@@ -280,13 +284,13 @@ def generate_plots(df: pd.DataFrame, timestamp: str):
     ax8b.set_title("Handshake Latency por Certificado", fontweight="bold")
     ax8b.set_xlabel("Certificado"); ax8b.set_ylabel("Handshake (ms)")
 
-    # 8c – Marcador de posición para Gráfica de Éxito o Distribución General
+    # 8c – Distribución General (Corregido deprecación asignando hue=version)
     ax8c = fig.add_subplot(gs[1, 0])
-    sns.boxplot(data=df, x="version", y="tte_ms", palette=palette_v, ax=ax8c)
+    sns.boxplot(data=df, x="version", y="tte_ms", hue="version", palette=palette_v, ax=ax8c, legend=False)
     ax8c.set_title("Distribución Global del TTE", fontweight="bold")
     ax8c.set_ylabel("TTE (ms)")
 
-    # 8d – Overhead Ratio medio por versión y certificado
+    # 8d – Overhead Ratio medio (¡Ahora sí se graficará!)
     ax8d = fig.add_subplot(gs[1, 1])
     agg_or = df.groupby(["cert_type", "version"])["overhead_ratio"].mean().reset_index()
     sns.barplot(data=agg_or, x="cert_type", y="overhead_ratio", hue="version",
@@ -312,7 +316,6 @@ def run():
     certificados = ["short", "long"]
     repeticiones = 30   
 
-    # Escenarios Markovianos (Gilbert-Elliot)
     escenarios_perdida = [
         {"name": "No_Loss",       "p_gb": 0.0,  "p_bg": 100.0},
         {"name": "Short_Bursts",  "p_gb": 2.0,  "p_bg": 50.0},  
@@ -325,7 +328,6 @@ def run():
         for l in latencias:
             for esc in escenarios_perdida:
                 for j in jitters:
-                    # Aplicamos Gilbert-Elliot dinámicamente según el bucle
                     manager.set_network_gilbert_elliot(l, esc["p_gb"], esc["p_bg"], j)
 
                     for v in versiones:
@@ -357,19 +359,13 @@ def run():
 
                 print(f"✓ Lat:{l}ms | Escenario:{esc['name']} completado")
 
-        # ── Persistencia de Datos ──
         df_all = pd.DataFrame(manager.results)
-
-        # Guardar crudo con intentos fallidos
         df_all.to_csv(f"{PATH_DATA}/metrics_raw_{ts}.csv", index=False)
 
-        # Filtrar exitosos para las gráficas de rendimiento numérico
         df_clean = df_all.dropna(subset=["tte_ms", "handshake_ms"])
         df_clean.to_csv(f"{PATH_DATA}/metrics_clean_{ts}.csv", index=False)
 
         print(f"✓ Archivos CSV generados con éxito.")
-        
-        # Mandar los datos limpios a la suite completa de subplots
         generate_plots(df_clean, ts)
 
     finally:
