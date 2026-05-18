@@ -1,379 +1,693 @@
-import pandas as pd
-import numpy as np
-import time
-import subprocess
 import os
 import re
+import time
+import warnings
+import subprocess
+from datetime import datetime
+
+import numpy as np
+import pandas as pd
+
 import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
 import seaborn as sns
+
 from pyroute2 import IPRoute
-from datetime import datetime
-import warnings
+
+# ─────────────────────────────────────────────────────────────
+# Estadística
+# ─────────────────────────────────────────────────────────────
+
+import scipy.stats as stats
+import statsmodels.api as sm
+
+from statsmodels.formula.api import ols, logit
+from statsmodels.stats.multicomp import pairwise_tukeyhsd
+
 warnings.filterwarnings("ignore")
 
-# ─── Rutas ────────────────────────────────────────────────────────────────────
-PATH_DATA  = "data"
+# ─────────────────────────────────────────────────────────────
+# Rutas
+# ─────────────────────────────────────────────────────────────
+
+PATH_DATA = "data"
 PATH_PLOTS = "plots"
-PATH_LOGS  = "logs"
+PATH_LOGS = "logs"
 
 for folder in [PATH_DATA, PATH_PLOTS, PATH_LOGS]:
     os.makedirs(folder, exist_ok=True)
 
 
-# ─── Helpers de métricas de red ───────────────────────────────────────────────
+# ─────────────────────────────────────────────────────────────
+# Helpers de red
+# ─────────────────────────────────────────────────────────────
+
 
 def _get_tcp_retransmits() -> int:
-    """Lee el acumulado global de retransmisiones TCP desde /proc/net/netstat."""
+    """Obtiene retransmisiones TCP acumuladas desde el kernel Linux."""
+
     try:
         with open("/proc/net/netstat") as f:
             lines = f.read().splitlines()
+
         for i, line in enumerate(lines):
             if line.startswith("TcpExt:") and i + 1 < len(lines):
-                keys   = line.split()
+                keys = line.split()
                 values = lines[i + 1].split()
-                idx = keys.index("TCPRetransFail") if "TCPRetransFail" in keys else None
-                if idx is None and "RetransSegs" in keys:
+
+                if "RetransSegs" in keys:
                     idx = keys.index("RetransSegs")
-                if idx:
                     return int(values[idx])
+
+                if "TCPRetransFail" in keys:
+                    idx = keys.index("TCPRetransFail")
+                    return int(values[idx])
+
     except Exception:
         pass
-    try:
-        with open("/proc/net/snmp") as f:
-            content = f.read()
-        match = re.search(r"Tcp:.*?\nTcp:\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(\d+)", content, re.S)
-        if match:
-            return int(match.group(1))
-    except Exception:
-        pass
+
     return 0
 
 
-def _parse_openssl_output(stderr: str, stdout: str):
-    """
-    Extrae del output de openssl s_client los bytes de control y datos.
-    Removido el sesgo de -brief para garantizar la lectura de estadísticas.
-    """
-    ctrl_bytes   = 0
-    data_bytes   = 0
 
-    # Buscar en stderr el reporte estadístico clásico de OpenSSL s_client
-    hs_match = re.search(r"VIP\s+handshake\s+has\s+read\s+(\d+)\s+bytes\s+and\s+written\s+(\d+)\s+bytes|👑\s*SSL\s+handshake\s+has\s+read\s+(\d+)\s+bytes\s+and\s+written\s+(\d+)\s+bytes", stderr, re.I)
-    
-    # Intento genérico si el formato varía por la versión de OpenSSL
-    if not hs_match:
-        hs_match = re.search(r"handshake\s+has\s+read\s+(\d+)\s+bytes\s+and\s+written\s+(\d+)\s+bytes", stderr, re.I)
+def _parse_openssl_output(stderr: str, stdout: str):
+    """Extrae bytes de handshake y payload HTTP."""
+
+    ctrl_bytes = 0
+    data_bytes = 0
+
+    hs_match = re.search(
+        r"handshake\s+has\s+read\s+(\d+)\s+bytes\s+and\s+written\s+(\d+)\s+bytes",
+        stderr,
+        re.I,
+    )
 
     if hs_match:
-        # Filtrar grupos que no sean None debido al OR de la expresión regular
-        valid_groups = [int(g) for g in hs_match.groups() if g is not None]
-        if len(valid_groups) >= 2:
-            ctrl_bytes = valid_groups[0] + valid_groups[1]
+        ctrl_bytes = int(hs_match.group(1)) + int(hs_match.group(2))
 
-    # Calcular bytes útiles del payload HTTP enviado por s_server -www
     cl_match = re.search(r"Content-Length:\s*(\d+)", stdout, re.I)
+
     if cl_match:
         data_bytes = int(cl_match.group(1))
     elif stdout:
-        data_bytes = max(len(stdout.encode('utf-8', errors='ignore')), 1)
+        data_bytes = len(stdout.encode("utf-8", errors="ignore"))
 
-    return ctrl_bytes, data_bytes
+    return ctrl_bytes, max(data_bytes, 1)
 
 
-# ─── Clase principal ──────────────────────────────────────────────────────────
+# ─────────────────────────────────────────────────────────────
+# Effect Size
+# ─────────────────────────────────────────────────────────────
+
+
+def cohens_d(x, y):
+    """Calcula Cohen's d."""
+
+    nx = len(x)
+    ny = len(y)
+
+    dof = nx + ny - 2
+
+    pooled_std = np.sqrt(
+        ((nx - 1) * np.var(x, ddof=1) + (ny - 1) * np.var(y, ddof=1)) / dof
+    )
+
+    return (np.mean(x) - np.mean(y)) / pooled_std
+
+
+# ─────────────────────────────────────────────────────────────
+# Bootstrap Confidence Interval
+# ─────────────────────────────────────────────────────────────
+
+
+def bootstrap_ci(data, n_boot=2000, ci=95):
+    """Bootstrap confidence interval para la media."""
+
+    means = []
+
+    for _ in range(n_boot):
+        sample = np.random.choice(data, size=len(data), replace=True)
+        means.append(np.mean(sample))
+
+    alpha = (100 - ci) / 2
+
+    lower = np.percentile(means, alpha)
+    upper = np.percentile(means, 100 - alpha)
+
+    return lower, upper
+
+
+# ─────────────────────────────────────────────────────────────
+# Clase experimental
+# ─────────────────────────────────────────────────────────────
+
 
 class ExperimentManager:
+
     def __init__(self, interface="lo"):
+
         self.ip = IPRoute()
+
         try:
             self.interface = self.ip.link_lookup(ifname=interface)[0]
         except Exception as e:
-            print(f"Error: Interfaz {interface} no encontrada: {e}")
+            print(f"Error: interfaz no encontrada -> {e}")
             exit(1)
+
         self.results = []
 
-    def set_network_gilbert_elliot(self, latency, p_gb, p_bg, jitter=0):
-        """Configura la red usando el modelo de ráfagas de Gilbert-Elliot."""
-        self.clear_network()
-        self.ip.tc("add", "netem", self.interface,
-                   handle="1:",
-                   delay=int(latency) * 1000,
-                   jitter=int(jitter) * 1000,
-                   distribution="normal",
-                   gemodel="ge",
-                   p=float(p_gb),
-                   q=float(p_bg),
-                   r=0.0,
-                   h=100.0)
-
     def clear_network(self):
+
         try:
             self.ip.tc("del", "netem", self.interface, handle="1:")
         except Exception:
             pass
 
-    def start_openssl_server(self, version, cert_type, port=4433):
-        cert_file = f"certs/cert_{cert_type}.pem"
-        key_file  = f"certs/key_{cert_type}.pem"
-        tls_flag  = "-tls1_2" if version == "TLS1.2" else "-tls1_3"
-        cmd = [
-            "openssl", "s_server",
-            "-accept", str(port),
-            "-cert", cert_file, "-key", key_file,
-            tls_flag, "-www", "-quiet"
-        ]
-        return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def set_network_gilbert_elliot(self, latency, p_gb, p_bg, jitter=0):
 
-    def measure_connection(self, version, port=4433):
+        self.clear_network()
+
+        self.ip.tc(
+            "add",
+            "netem",
+            self.interface,
+            handle="1:",
+            delay=int(latency) * 1000,
+            jitter=int(jitter) * 1000,
+            distribution="normal",
+            gemodel="ge",
+            p=float(p_gb),
+            q=float(p_bg),
+            r=0.0,
+            h=100.0,
+        )
+
+    def start_openssl_server(self, version, cert_type, port):
+
+        cert_file = f"certs/cert_{cert_type}.pem"
+        key_file = f"certs/key_{cert_type}.pem"
+
         tls_flag = "-tls1_2" if version == "TLS1.2" else "-tls1_3"
+
+        cmd = [
+            "openssl",
+            "s_server",
+            "-accept",
+            str(port),
+            "-cert",
+            cert_file,
+            "-key",
+            key_file,
+            tls_flag,
+            "-www",
+            "-quiet",
+        ]
+
+        return subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def measure_connection(self, version, port):
+
+        tls_flag = "-tls1_2" if version == "TLS1.2" else "-tls1_3"
+
         retrans_before = _get_tcp_retransmits()
 
-        # ── Medición TTE total (Se elimina -brief para habilitar el volcado de bytes en stderr) ──
         cmd_full = (
             f"echo -e 'GET / HTTP/1.0\\r\\n\\r\\n' | "
             f"timeout 5s openssl s_client -connect localhost:{port} {tls_flag}"
         )
+
         t0 = time.perf_counter()
-        proc_full = subprocess.run(cmd_full, shell=True, capture_output=True, text=True)
+
+        proc_full = subprocess.run(
+            cmd_full,
+            shell=True,
+            capture_output=True,
+            text=True,
+        )
+
         tte_ms = (time.perf_counter() - t0) * 1000
+
         success = 1 if proc_full.returncode == 0 else 0
+
         if not success:
             tte_ms = np.nan
 
-        # ── Handshake latency (Solo negociación) ──
         cmd_hs = (
-            f"timeout 5s openssl s_client -connect localhost:{port} {tls_flag} "
-            f"-no_ticket -sess_out /dev/null < /dev/null"
+            f"timeout 5s openssl s_client -connect localhost:{port} "
+            f"{tls_flag} -no_ticket -sess_out /dev/null < /dev/null"
         )
-        t1 = time.perf_counter()
-        proc_hs = subprocess.run(cmd_hs, shell=True, capture_output=True, text=True)
-        handshake_ms = (time.perf_counter() - t1) * 1000 if proc_hs.returncode == 0 else np.nan
 
-        # ── Bytes de control y útiles con parser corregido ──
-        ctrl_bytes, data_bytes = _parse_openssl_output(
-            proc_full.stderr, proc_full.stdout
+        t1 = time.perf_counter()
+
+        proc_hs = subprocess.run(
+            cmd_hs,
+            shell=True,
+            capture_output=True,
+            text=True,
         )
-        
-        if success and data_bytes > 0 and ctrl_bytes > 0:
-            overhead_ratio = ctrl_bytes / data_bytes
-        else:
-            overhead_ratio = np.nan
+
+        handshake_ms = (
+            (time.perf_counter() - t1) * 1000
+            if proc_hs.returncode == 0
+            else np.nan
+        )
+
+        ctrl_bytes, data_bytes = _parse_openssl_output(
+            proc_full.stderr,
+            proc_full.stdout,
+        )
+
+        overhead_ratio = (
+            ctrl_bytes / data_bytes
+            if success and ctrl_bytes > 0 and data_bytes > 0
+            else np.nan
+        )
 
         retrans_after = _get_tcp_retransmits()
+
         retrans_count = max(retrans_after - retrans_before, 0)
 
         return {
-            "tte_ms":         tte_ms,
-            "handshake_ms":   handshake_ms,
+            "tte_ms": tte_ms,
+            "handshake_ms": handshake_ms,
             "overhead_ratio": overhead_ratio,
-            "retrans_count":  retrans_count,
-            "success":        success,
+            "retrans_count": retrans_count,
+            "success": success,
         }
 
 
-# ─── Generación de gráficas ───────────────────────────────────────────────────
+# ─────────────────────────────────────────────────────────────
+# Estadística Formal
+# ─────────────────────────────────────────────────────────────
 
-def generate_plots(df: pd.DataFrame, timestamp: str):
-    sns.set_theme(style="whitegrid", font_scale=1.1)
-    palette_v = {"TLS1.2": "#E07B39", "TLS1.3": "#3A86FF"}
 
-    # ── 1. Comparativa TTE ──
-    g = sns.catplot(
-        data=df, kind="bar",
-        x="latency_cfg", y="tte_ms", hue="version",
-        col="loss_scenario", palette=palette_v, alpha=.85, height=4, aspect=1.1,
-        errorbar="sd", capsize=.1
+def execute_statistical_analysis(df_all, df_clean, timestamp):
+
+    report = []
+
+    report.append("=" * 80)
+    report.append("REPORTE ESTADÍSTICO FORMAL")
+    report.append("=" * 80)
+    report.append("")
+
+    # ─────────────────────────────────────────
+    # Welch T-Test
+    # ─────────────────────────────────────────
+
+    report.append("1. WELCH T-TEST")
+    report.append("-" * 80)
+
+    sub = df_clean[
+        (df_clean.latency_cfg == 300)
+        & (df_clean.jitter_ms == 50)
+        & (df_clean.loss_scenario == "Long_Bursts")
+    ]
+
+    tls12 = sub[sub.version == "TLS1.2"]["tte_ms"].dropna()
+    tls13 = sub[sub.version == "TLS1.3"]["tte_ms"].dropna()
+
+    if len(tls12) > 3 and len(tls13) > 3:
+
+        t_stat, p_val = stats.ttest_ind(
+            tls12,
+            tls13,
+            equal_var=False,
+        )
+
+        d = cohens_d(tls12, tls13)
+
+        ci12 = bootstrap_ci(tls12)
+        ci13 = bootstrap_ci(tls13)
+
+        report.append(f"TLS1.2 mean: {tls12.mean():.2f} ms")
+        report.append(f"TLS1.3 mean: {tls13.mean():.2f} ms")
+        report.append("")
+
+        report.append(f"Welch t-statistic: {t_stat:.4f}")
+        report.append(f"p-value: {p_val:.6e}")
+        report.append(f"Cohen's d: {d:.4f}")
+
+        report.append("")
+
+        report.append(
+            f"TLS1.2 bootstrap CI95: [{ci12[0]:.2f}, {ci12[1]:.2f}]"
+        )
+
+        report.append(
+            f"TLS1.3 bootstrap CI95: [{ci13[0]:.2f}, {ci13[1]:.2f}]"
+        )
+
+        report.append("")
+
+        if p_val < 0.05:
+            report.append("Resultado: diferencia estadísticamente significativa.")
+        else:
+            report.append("Resultado: no se detectó diferencia significativa.")
+
+    report.append("\n")
+
+    # ─────────────────────────────────────────
+    # Two-Way ANOVA
+    # ─────────────────────────────────────────
+
+    report.append("2. TWO-WAY ANOVA")
+    report.append("-" * 80)
+
+    model = ols(
+        "tte_ms ~ C(version) * C(loss_scenario)",
+        data=df_clean,
+    ).fit()
+
+    anova = sm.stats.anova_lm(model, typ=2)
+
+    report.append(anova.to_string())
+    report.append("\n")
+
+    # ─────────────────────────────────────────
+    # Tukey HSD
+    # ─────────────────────────────────────────
+
+    report.append("3. TUKEY HSD")
+    report.append("-" * 80)
+
+    df_clean = df_clean.copy()
+
+    df_clean["interaction_group"] = (
+        df_clean["version"] + "_" + df_clean["loss_scenario"]
     )
-    g.set_axis_labels("Latencia Configurada (ms)", "TTE (ms)")
-    g.set_titles("Escenario: {col_name}")
-    g.fig.suptitle("TTE por Condición de Red (Gilbert-Elliot) y Versión TLS", y=1.02, fontweight="bold")
-    g.savefig(f"{PATH_PLOTS}/1_tte_comparativa_{timestamp}.png", bbox_inches="tight", dpi=150)
+
+    tukey = pairwise_tukeyhsd(
+        endog=df_clean["tte_ms"],
+        groups=df_clean["interaction_group"],
+        alpha=0.05,
+    )
+
+    report.append(str(tukey.summary()))
+    report.append("\n")
+
+    # ─────────────────────────────────────────
+    # Logistic Regression
+    # ─────────────────────────────────────────
+
+    report.append("4. REGRESIÓN LOGÍSTICA")
+    report.append("-" * 80)
+
+    try:
+
+        logit_model = logit(
+            "success ~ C(version, Treatment('TLS1.2')) + latency_cfg + I(latency_cfg**2) + jitter_ms + C(loss_scenario, Treatment('No_Loss'))",
+            data=df_all,
+        ).fit(disp=0)
+
+        report.append(logit_model.summary().as_text())
+        report.append("\n")
+
+        odds_ratios = np.exp(logit_model.params)
+
+        report.append("Odds Ratios:")
+
+        for idx, value in odds_ratios.items():
+            if idx != "Intercept":
+                report.append(f"{idx}: {value:.4f}")
+
+        report.append("\n")
+        report.append(f"Pseudo R² (McFadden): {logit_model.prsquared:.4f}")
+
+    except Exception as e:
+        report.append(f"Error en modelo logístico: {e}")
+
+    report.append("\n")
+    report.append("=" * 80)
+
+    final_report = "\n".join(report)
+
+    print(final_report)
+
+    with open(
+        f"{PATH_LOGS}/statistical_report_{timestamp}.txt",
+        "w",
+        encoding="utf-8",
+    ) as f:
+        f.write(final_report)
+
+
+# ─────────────────────────────────────────────────────────────
+# Visualización
+# ─────────────────────────────────────────────────────────────
+
+
+def generate_plots(df, timestamp):
+
+    sns.set_theme(style="whitegrid", font_scale=1.05)
+
+    palette = {
+        "TLS1.2": "#E07B39",
+        "TLS1.3": "#3A86FF",
+    }
+
+    # TTE
+
+    g = sns.catplot(
+        data=df,
+        kind="bar",
+        x="latency_cfg",
+        y="tte_ms",
+        hue="version",
+        col="loss_scenario",
+        palette=palette,
+        errorbar=("ci", 95),
+        capsize=0.1,
+        height=4,
+        aspect=1.1,
+    )
+
+    g.set_axis_labels("Latencia (ms)", "TTE (ms)")
+
+    g.fig.suptitle(
+        "TTE bajo Modelo Gilbert-Elliot",
+        y=1.02,
+        fontweight="bold",
+    )
+
+    g.savefig(
+        f"{PATH_PLOTS}/tte_comparison_{timestamp}.png",
+        dpi=150,
+        bbox_inches="tight",
+    )
+
     plt.close("all")
 
-    # ── 2. Impacto del certificado ──
-    fig, ax = plt.subplots(figsize=(9, 5))
-    sns.boxplot(data=df, x="cert_type", y="handshake_ms", hue="version",
-                palette=palette_v, ax=ax, width=0.5, flierprops=dict(marker="o", ms=3))
-    ax.set_title("Impacto del Tamaño del Certificado en el Handshake", fontweight="bold")
-    ax.set_xlabel("Tipo de Certificado")
-    ax.set_ylabel("Handshake Latency (ms)")
-    fig.savefig(f"{PATH_PLOTS}/2_handshake_cert_{timestamp}.png", bbox_inches="tight", dpi=150)
-    plt.close("all")
+    # Violin
 
-    # ── 3. Heatmap: Handshake Latency media ──
-    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
-    for ax, ver in zip(axes, ["TLS1.2", "TLS1.3"]):
-        sub_df = df[df.version == ver]
-        if not sub_df.empty:
-            pivot = (sub_df.groupby(["latency_cfg", "loss_scenario"])["handshake_ms"]
-                     .mean()
-                     .unstack("loss_scenario"))
-            sns.heatmap(pivot, ax=ax, cmap="YlOrRd", annot=True, fmt=".0f",
-                        linewidths=.5, cbar_kws={"label": "ms"})
-        ax.set_title(f"{ver} — Handshake Latency media (ms)", fontweight="bold")
-        ax.set_xlabel("Escenario de Pérdida")
-        ax.set_ylabel("Latencia Configurada (ms)")
-    fig.suptitle("Heatmap: Handshake Latency bajo Gilbert-Elliot", fontsize=14, fontweight="bold")
-    fig.savefig(f"{PATH_PLOTS}/3_heatmap_handshake_{timestamp}.png", bbox_inches="tight", dpi=150)
-    plt.close("all")
-
-    # ── 4. Retransmissions vs. Escenario de pérdida ──
-    fig, ax = plt.subplots(figsize=(9, 5))
-    retrans_agg = (df.groupby(["loss_scenario", "version"])["retrans_count"]
-                   .mean().reset_index())
-    sns.lineplot(data=retrans_agg, x="loss_scenario", y="retrans_count", hue="version",
-                 palette=palette_v, marker="o", linewidth=2.2, ax=ax)
-    ax.set_title("Retransmisiones TCP según Escenario de Ráfagas", fontweight="bold")
-    ax.set_xlabel("Escenario de Pérdida")
-    ax.set_ylabel("Retransmisiones promedio")
-    ax.legend(title="Versión TLS")
-    fig.savefig(f"{PATH_PLOTS}/4_retrans_vs_loss_{timestamp}.png", bbox_inches="tight", dpi=150)
-    plt.close("all")
-
-    # ── 6. Overhead Ratio vs. Latencia configurada ──
-    fig, axes = plt.subplots(1, 2, figsize=(13, 5), sharey=True)
-    for ax, ver in zip(axes, ["TLS1.2", "TLS1.3"]):
-        sub = df[df.version == ver].dropna(subset=["overhead_ratio"])
-        if len(sub) > 0:
-            sns.scatterplot(data=sub, x="latency_cfg", y="overhead_ratio",
-                            hue="loss_scenario", palette="cool", size="jitter_ms",
-                            sizes=(30, 180), alpha=0.6, ax=ax)
-            if len(sub["latency_cfg"].unique()) > 1:
-                z = np.polyfit(sub["latency_cfg"], sub["overhead_ratio"], 1)
-                p = np.poly1d(z)
-                xs = sorted(sub["latency_cfg"].unique())
-                ax.plot(xs, p(xs), "--", color="gray", linewidth=1.5, label="Tendencia")
-        ax.set_title(f"{ver} — Overhead Ratio", fontweight="bold")
-        ax.set_xlabel("Latencia Configurada (ms)")
-        ax.set_ylabel("Overhead Ratio (ctrl / útil)")
-        if ax.get_legend():
-            ax.legend(title="Escenario / Jitter", fontsize=8)
-    fig.suptitle("Overhead Ratio vs. Latencia (Gilbert-Elliot)", fontsize=14, fontweight="bold")
-    fig.savefig(f"{PATH_PLOTS}/6_overhead_ratio_{timestamp}.png", bbox_inches="tight", dpi=150)
-    plt.close("all")
-
-    # ── 7. Violin: distribución de TTE ──
     fig, ax = plt.subplots(figsize=(10, 5))
-    sns.violinplot(data=df, x="jitter_ms", y="tte_ms", hue="version",
-                   split=True, palette=palette_v, inner="quartile",
-                   density_norm="width", ax=ax)
-    ax.set_title("Distribución de TTE por Jitter y Versión TLS", fontweight="bold")
-    ax.set_xlabel("Jitter Configurado (ms)")
-    ax.set_ylabel("TTE (ms)")
-    fig.savefig(f"{PATH_PLOTS}/7_violin_tte_jitter_{timestamp}.png", bbox_inches="tight", dpi=150)
+
+    sns.violinplot(
+        data=df,
+        x="jitter_ms",
+        y="tte_ms",
+        hue="version",
+        split=True,
+        inner="quartile",
+        palette=palette,
+        density_norm="width",
+        ax=ax,
+    )
+
+    ax.set_title("Distribución TTE vs Jitter", fontweight="bold")
+
+    fig.savefig(
+        f"{PATH_PLOTS}/violin_tte_{timestamp}.png",
+        dpi=150,
+        bbox_inches="tight",
+    )
+
     plt.close("all")
 
-    # ── 8. Dashboard de resumen: 4 métricas clave ──
-    fig = plt.figure(figsize=(16, 10))
-    gs = gridspec.GridSpec(2, 2, figure=fig, hspace=0.45, wspace=0.35)
 
-    # 8a – TTE medio
-    ax8a = fig.add_subplot(gs[0, 0])
-    agg_tte = df.groupby(["latency_cfg", "version"])["tte_ms"].mean().reset_index()
-    sns.lineplot(data=agg_tte, x="latency_cfg", y="tte_ms", hue="version",
-                 palette=palette_v, marker="o", ax=ax8a)
-    ax8a.set_title("TTE Promedio vs. Latencia", fontweight="bold")
-    ax8a.set_xlabel("Latencia (ms)"); ax8a.set_ylabel("TTE (ms)")
+# ─────────────────────────────────────────────────────────────
+# Pipeline principal
+# ─────────────────────────────────────────────────────────────
 
-    # 8b – Handshake Latency media
-    ax8b = fig.add_subplot(gs[0, 1])
-    agg_hs = df.groupby(["cert_type", "version"])["handshake_ms"].mean().reset_index()
-    sns.barplot(data=agg_hs, x="cert_type", y="handshake_ms", hue="version",
-                palette=palette_v, ax=ax8b)
-    ax8b.set_title("Handshake Latency por Certificado", fontweight="bold")
-    ax8b.set_xlabel("Certificado"); ax8b.set_ylabel("Handshake (ms)")
-
-    # 8c – Distribución General (Corregido deprecación asignando hue=version)
-    ax8c = fig.add_subplot(gs[1, 0])
-    sns.boxplot(data=df, x="version", y="tte_ms", hue="version", palette=palette_v, ax=ax8c, legend=False)
-    ax8c.set_title("Distribución Global del TTE", fontweight="bold")
-    ax8c.set_ylabel("TTE (ms)")
-
-    # 8d – Overhead Ratio medio (¡Ahora sí se graficará!)
-    ax8d = fig.add_subplot(gs[1, 1])
-    agg_or = df.groupby(["cert_type", "version"])["overhead_ratio"].mean().reset_index()
-    sns.barplot(data=agg_or, x="cert_type", y="overhead_ratio", hue="version",
-                palette=palette_v, ax=ax8d)
-    ax8d.set_title("Overhead Ratio por Certificado", fontweight="bold")
-    ax8d.set_xlabel("Certificado"); ax8d.set_ylabel("Ratio (ctrl/útil)")
-
-    fig.suptitle("Dashboard de Resumen — Modelo Gilbert-Elliot en TLS", fontsize=16, fontweight="bold")
-    fig.savefig(f"{PATH_PLOTS}/8_dashboard_{timestamp}.png", bbox_inches="tight", dpi=150)
-    plt.close("all")
-
-    print(f"✓ Gráficas avanzadas guardadas en '{PATH_PLOTS}/'")
-
-
-# ─── Pipeline principal ───────────────────────────────────────────────────────
 
 def run():
+
     manager = ExperimentManager(interface="lo")
 
     latencias = [20, 100, 300]
-    jitters   = [0, 10, 50]
+    jitters = [0, 10, 50]
+
     versiones = ["TLS1.2", "TLS1.3"]
     certificados = ["short", "long"]
-    repeticiones = 30   
+
+    repeticiones = 30
 
     escenarios_perdida = [
-        {"name": "No_Loss",       "p_gb": 0.0,  "p_bg": 100.0},
-        {"name": "Short_Bursts",  "p_gb": 2.0,  "p_bg": 50.0},  
-        {"name": "Long_Bursts",   "p_gb": 5.0,  "p_bg": 15.0}   
+        {
+            "name": "No_Loss",
+            "p_gb": 0.0,
+            "p_bg": 100.0,
+        },
+        {
+            "name": "Short_Bursts",
+            "p_gb": 2.0,
+            "p_bg": 50.0,
+        },
+        {
+            "name": "Long_Bursts",
+            "p_gb": 5.0,
+            "p_bg": 15.0,
+        },
     ]
 
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    port_map = {
+        "TLS1.2": 4433,
+        "TLS1.3": 4434,
+    }
+
+    servers = []
 
     try:
-        for l in latencias:
-            for esc in escenarios_perdida:
-                for j in jitters:
-                    manager.set_network_gilbert_elliot(l, esc["p_gb"], esc["p_bg"], j)
 
-                    for v in versiones:
-                        for c in certificados:
+        # ─────────────────────────────────────
+        # Servidores persistentes
+        # ─────────────────────────────────────
+
+        for version in versiones:
+            for cert in certificados:
+
+                port = port_map[version] + (0 if cert == "short" else 10)
+
+                srv = manager.start_openssl_server(
+                    version,
+                    cert,
+                    port,
+                )
+
+                servers.append(srv)
+
+        time.sleep(1.5)
+
+        # ─────────────────────────────────────
+        # Experimento
+        # ─────────────────────────────────────
+
+        for latency in latencias:
+
+            for scenario in escenarios_perdida:
+
+                for jitter in jitters:
+
+                    manager.set_network_gilbert_elliot(
+                        latency,
+                        scenario["p_gb"],
+                        scenario["p_bg"],
+                        jitter,
+                    )
+
+                    for version in versiones:
+
+                        for cert in certificados:
+
+                            port = port_map[version] + (
+                                0 if cert == "short" else 10
+                            )
+
                             for i in range(repeticiones):
-                                srv = manager.start_openssl_server(v, c)
-                                time.sleep(0.1)
 
-                                metrics = manager.measure_connection(v)
+                                metrics = manager.measure_connection(
+                                    version,
+                                    port,
+                                )
 
-                                srv.terminate()
-                                srv.wait()
+                                manager.results.append(
+                                    {
+                                        "version": version,
+                                        "latency_cfg": latency,
+                                        "loss_scenario": scenario["name"],
+                                        "p_gb": scenario["p_gb"],
+                                        "p_bg": scenario["p_bg"],
+                                        "jitter_ms": jitter,
+                                        "cert_type": cert,
+                                        "iteration": i,
+                                        "tte_ms": metrics["tte_ms"],
+                                        "handshake_ms": metrics["handshake_ms"],
+                                        "overhead_ratio": metrics[
+                                            "overhead_ratio"
+                                        ],
+                                        "retrans_count": metrics[
+                                            "retrans_count"
+                                        ],
+                                        "success": metrics["success"],
+                                    }
+                                )
 
-                                manager.results.append({
-                                    "version":        v,
-                                    "latency_cfg":    l,
-                                    "loss_scenario":  esc["name"],
-                                    "p_gb":           esc["p_gb"],
-                                    "p_bg":           esc["p_bg"],
-                                    "jitter_ms":      j,
-                                    "cert_type":      c,
-                                    "iteration":      i,
-                                    "tte_ms":         metrics["tte_ms"],
-                                    "handshake_ms":   metrics["handshake_ms"],
-                                    "overhead_ratio": metrics["overhead_ratio"],
-                                    "retrans_count":  metrics["retrans_count"],
-                                    "success":        metrics["success"],
-                                })
+                    print(
+                        f"✓ latency={latency}ms | scenario={scenario['name']} | jitter={jitter}"
+                    )
 
-                print(f"✓ Lat:{l}ms | Escenario:{esc['name']} completado")
+        # ─────────────────────────────────────
+        # DataFrames
+        # ─────────────────────────────────────
 
         df_all = pd.DataFrame(manager.results)
-        df_all.to_csv(f"{PATH_DATA}/metrics_raw_{ts}.csv", index=False)
 
-        df_clean = df_all.dropna(subset=["tte_ms", "handshake_ms"])
-        df_clean.to_csv(f"{PATH_DATA}/metrics_clean_{ts}.csv", index=False)
+        df_clean = df_all.dropna(
+            subset=["tte_ms", "handshake_ms"]
+        )
 
-        print(f"✓ Archivos CSV generados con éxito.")
-        generate_plots(df_clean, ts)
+        df_all.to_csv(
+            f"{PATH_DATA}/metrics_raw_{timestamp}.csv",
+            index=False,
+        )
+
+        df_clean.to_csv(
+            f"{PATH_DATA}/metrics_clean_{timestamp}.csv",
+            index=False,
+        )
+
+        print("✓ CSVs exportados")
+
+        # ─────────────────────────────────────
+        # Visualización
+        # ─────────────────────────────────────
+
+        generate_plots(df_clean, timestamp)
+
+        # ─────────────────────────────────────
+        # Estadística
+        # ─────────────────────────────────────
+
+        execute_statistical_analysis(
+            df_all,
+            df_clean,
+            timestamp,
+        )
 
     finally:
+
         manager.clear_network()
+
+        for srv in servers:
+            try:
+                srv.terminate()
+            except Exception:
+                pass
+
+
+# ─────────────────────────────────────────────────────────────
+# Main
+# ─────────────────────────────────────────────────────────────
 
 
 if __name__ == "__main__":
+
     if os.geteuid() != 0:
-        print("Error: Ejecuta con sudo.")
+        print("Ejecuta con sudo.")
     else:
         run()
