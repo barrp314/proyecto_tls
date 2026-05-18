@@ -108,3 +108,61 @@ ls -lh data/
 # Verificar la creación de los diagramas analíticos
 ls -lh plots/
 ```
+
+## E. Mantenimiento de Permisos de Archivos de Salida
+
+**El Bloqueo de Git por `sudo`**
+
+Debido a que el script de automatización se ejecuta con privilegios de root, todos los archivos generados en las carpetas `data/`, `plots/` y `logs/` se guardan bajo la propiedad de `root`. Si intentas cambiar de rama (`git checkout`) o manipular el repositorio con tu usuario estándar de Linux, Git arrojará errores de `Permission denied (unable to unlink)`.
+
+**Comando de Re-sincronización de Propietario**
+
+Al finalizar cada simulación masiva o antes de realizar operaciones con Git, ejecuta el siguiente comando en la raíz del proyecto para devolverle la propiedad de los archivos a tu usuario local:
+
+```bash
+sudo chown -R pbarr1904:pbarr1904 ~/proyecto_tls
+```
+
+## F. Despliegue Rápido desde GitHub
+
+Si deseas clonar y ejecutar este entorno de simulación en una nueva computadora o máquina virtual con arquitectura Linux Ubuntu/WSL, ejecuta el siguiente bloque secuencial de comandos:
+
+### 1. Clonar el repositorio y acceder
+
+```bash
+git clone [https://github.com/barrp314/proyecto_tls.git](https://github.com/barrp314/proyecto_tls.git)
+cd proyecto_tls/
+```
+
+### 2. Configurar el entorno Conda e instalar dependencias
+Asegúrate de contar con Miniconda/Anaconda instalado y ejecuta:
+
+```bash
+# Crear el entorno con la suite científica base
+conda create -y -n cripto python=3.10 pandas numpy matplotlib seaborn scipy
+
+# Activar el entorno e instalar dependencias del kernel de red e inferencia lineal
+conda activate cripto
+pip install pyroute2 statsmodels
+```
+
+### 3. Crear los certificados criptográficos requeridos
+El pipeline busca un par de llaves y certificados en una carpeta local. Estructúrala corriendo:
+
+```bash
+mkdir -p certs/
+
+# Generar el certificado de control 'short' (RSA de 2048 bits)
+openssl req -x509 -nodes -days 365 -newkey rsa:2048 -keyout certs/key_short.pem -out certs/cert_short.pem -subj "/CN=localhost"
+
+# Generar el certificado de control 'long' (RSA de 4096 bits para simular overhead)
+openssl req -x509 -nodes -days 365 -newkey rsa:4096 -keyout certs/key_long.pem -out certs/cert_long.pem -subj "/CN=localhost"
+```
+
+### 4. Lanzar la Simulación
+Para correr la versión estable actual (`version-1.2`) con el motor estadístico avanzado:
+
+```bash
+git checkout version-1.2
+sudo ~/miniconda3/envs/cripto/bin/python -u scripts/main.py
+```
