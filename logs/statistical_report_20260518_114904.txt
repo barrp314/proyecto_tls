@@ -1,0 +1,84 @@
+================================================================================
+REPORTE ESTADÍSTICO FORMAL — VERSIÓN OPTIMIZADA (20260518_114904)
+================================================================================
+
+1. WELCH T-TEST (300ms Latencia, 50ms Jitter, Long_Bursts)
+--------------------------------------------------------------------------------
+TLS1.2 mean: 2360.19 ms | TLS1.3 mean: 1755.69 ms
+Welch t-statistic: 42.8290 | p-value: 2.100178e-73 | Cohen's d: 7.8195
+TLS1.2 bootstrap CI95: [2341.49, 2378.34]
+TLS1.3 bootstrap CI95: [1737.57, 1776.28]
+Resultado: Diferencia estadísticamente significativa.
+
+
+2. TWO-WAY ANOVA (Interacción global)
+--------------------------------------------------------------------------------
+                                   sum_sq      df          F        PR(>F)
+C(version)                   5.624580e+07     1.0  92.798570  1.128409e-21
+C(loss_scenario)             4.372279e+04     2.0   0.036069  9.645745e-01
+C(version):C(loss_scenario)  1.174615e+03     2.0   0.000969  9.990315e-01
+Residual                     1.960148e+09  3234.0        NaN           NaN
+
+
+3. PRUEBA POST-HOC TUKEY HSD
+--------------------------------------------------------------------------------
+               Multiple Comparison of Means - Tukey HSD, FWER=0.05                
+==================================================================================
+       group1              group2        meandiff p-adj   lower     upper   reject
+----------------------------------------------------------------------------------
+ TLS1.2_Long_Bursts      TLS1.2_No_Loss   -3.6045   1.0 -138.7039  131.4949  False
+ TLS1.2_Long_Bursts TLS1.2_Short_Bursts    5.2491   1.0 -129.8503  140.3485  False
+ TLS1.2_Long_Bursts  TLS1.3_Long_Bursts -261.8169   0.0 -396.9163 -126.7175   True
+ TLS1.2_Long_Bursts      TLS1.3_No_Loss -268.0957   0.0 -403.1951 -132.9962   True
+ TLS1.2_Long_Bursts TLS1.3_Short_Bursts -258.9828   0.0 -394.0822 -123.8834   True
+     TLS1.2_No_Loss TLS1.2_Short_Bursts    8.8535   1.0 -126.2459   143.953  False
+     TLS1.2_No_Loss  TLS1.3_Long_Bursts -258.2124   0.0 -393.3118  -123.113   True
+     TLS1.2_No_Loss      TLS1.3_No_Loss -264.4912   0.0 -399.5906 -129.3918   True
+     TLS1.2_No_Loss TLS1.3_Short_Bursts -255.3783   0.0 -390.4777 -120.2789   True
+TLS1.2_Short_Bursts  TLS1.3_Long_Bursts -267.0659   0.0 -402.1654 -131.9665   True
+TLS1.2_Short_Bursts      TLS1.3_No_Loss -273.3447   0.0 -408.4441 -138.2453   True
+TLS1.2_Short_Bursts TLS1.3_Short_Bursts -264.2319   0.0 -399.3313 -129.1324   True
+ TLS1.3_Long_Bursts      TLS1.3_No_Loss   -6.2788   1.0 -141.3782  128.8206  False
+ TLS1.3_Long_Bursts TLS1.3_Short_Bursts    2.8341   1.0 -132.2653  137.9335  False
+     TLS1.3_No_Loss TLS1.3_Short_Bursts    9.1129   1.0 -125.9865  144.2123  False
+----------------------------------------------------------------------------------
+
+
+4. REGRESIÓN LOGÍSTICA (Modelado del Éxito de Conexión)
+--------------------------------------------------------------------------------
+                           Logit Regression Results                           
+==============================================================================
+Dep. Variable:                success   No. Observations:                 3240
+Model:                          Logit   Df Residuals:                     3233
+Method:                           MLE   Df Model:                            6
+Date:                Mon, 18 May 2026   Pseudo R-squ.:                     inf
+Time:                        15:57:58   Log-Likelihood:            -7.0357e-11
+converged:                      False   LL-Null:                        0.0000
+Covariance Type:            nonrobust   LLR p-value:                     1.000
+==========================================================================================================================
+                                                             coef    std err          z      P>|z|      [0.025      0.975]
+--------------------------------------------------------------------------------------------------------------------------
+Intercept                                                 30.3340   1.39e+11   2.19e-10      1.000   -2.72e+11    2.72e+11
+C(version, Treatment('TLS1.2'))[T.TLS1.3]                  1.9868   3.67e+05   5.42e-06      1.000   -7.18e+05    7.18e+05
+C(loss_scenario, Treatment('No_Loss'))[T.Long_Bursts]     -5.4566   2.62e+06  -2.08e-06      1.000   -5.13e+06    5.13e+06
+C(loss_scenario, Treatment('No_Loss'))[T.Short_Bursts]    -5.4566   2.62e+06  -2.08e-06      1.000   -5.13e+06    5.13e+06
+latency_cfg                                                0.2302   7.39e+09   3.12e-11      1.000   -1.45e+10    1.45e+10
+I(latency_cfg ** 2)                                       -0.0007   2.31e+07  -3.11e-11      1.000   -4.53e+07    4.53e+07
+jitter_ms                                                  0.1171   2.52e+04   4.64e-06      1.000   -4.95e+04    4.95e+04
+==========================================================================================================================
+
+Complete Separation: The results show that there iscomplete separation or perfect prediction.
+In this case the Maximum Likelihood Estimator does not exist and the parameters
+are not identified.
+
+Odds Ratios:
+  · C(version, Treatment('TLS1.2'))[T.TLS1.3]: 7.2921
+  · C(loss_scenario, Treatment('No_Loss'))[T.Long_Bursts]: 0.0043
+  · C(loss_scenario, Treatment('No_Loss'))[T.Short_Bursts]: 0.0043
+  · latency_cfg: 1.2589
+  · I(latency_cfg ** 2): 0.9993
+  · jitter_ms: 1.1242
+
+Pseudo R² (McFadden): inf
+
+================================================================================
